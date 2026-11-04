@@ -25,6 +25,9 @@ describe("extractLinks", () => {
 		const links = extractLinks("See [[Omp-Config|the config]] and [[omp-config]] plus [[other]]. Not [single] brackets.");
 		expect(links).toEqual(["omp-config", "other"]);
 	});
+	test("normalizes title, folder, and markdown-extension link targets", () => {
+		expect(extractLinks("[[Project Alpha]] [[topics/Project Alpha.md|alpha]] [[project-alpha]]")).toEqual(["project-alpha"]);
+	});
 
 	test("ignores empty and whitespace-only links", () => {
 		expect(extractLinks("[[  ]] and [[]]")).toEqual([]);
@@ -43,6 +46,10 @@ describe("page references", () => {
 		expect(pageSlug("Omp Config")).toBe("omp-config");
 		expect(pageSlug("topics/omp-config.md")).toBe("omp-config");
 		expect(pageSlug("INDEX.md")).toBe("index-md");
+	});
+	test("rejects arbitrary markdown paths", () => {
+		expect(() => pagePath("../../outside.md")).toThrow("unsupported wiki page path");
+		expect(() => pagePath("notes/private.md")).toThrow("unsupported wiki page path");
 	});
 });
 
@@ -123,6 +130,20 @@ describe("VaultIndex.search", () => {
 		expect((await index.search("beta")).length).toBe(1);
 		await store.deletePage("topics/one.md");
 		expect((await index.search("alpha")).length).toBe(0);
+	});
+	test("search sees edits made directly in Obsidian", async () => {
+		await store.writeTopic({ title: "One", body: "oldword" });
+		expect((await index.search("oldword")).length).toBe(1);
+		await Bun.write(join(dir, "topics/one.md"), `---
+title: One
+created: now
+updated: now
+---
+
+newword
+`);
+		expect(await index.search("oldword")).toEqual([]);
+		expect((await index.search("newword")).map(hit => hit.path)).toEqual(["topics/one.md"]);
 	});
 
 	test("does not index the generated index page", async () => {

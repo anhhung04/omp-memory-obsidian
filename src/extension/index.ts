@@ -111,7 +111,7 @@ export default function obsidianWiki(pi: ExtensionAPI): void {
 		name: TOOL_READ,
 		label: "Wiki Read",
 		description:
-			'Read a wiki page by concept title ("omp config") or vault-relative path ("topics/omp-config.md", "INDEX.md"). Returns the markdown body and frontmatter; a missing page is reported explicitly rather than treated as empty.',
+			'Read a page by concept title ("omp config") or vault-relative path ("topics/omp-config.md", "INDEX.md"). Returns the markdown body; frontmatter is included in structured details. A missing page is reported explicitly rather than treated as empty.',
 		parameters: z.object({
 			page: z.string().describe("Concept title or vault-relative path"),
 		}),

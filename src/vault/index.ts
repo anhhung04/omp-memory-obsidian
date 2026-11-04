@@ -1,7 +1,6 @@
 /**
- * In-memory full-text search over the vault. Rebuilt lazily on first search
- * and invalidated wholesale on any store write — at personal-vault scale
- * (hundreds of small pages) a full rescan is milliseconds and always correct.
+ * Full-text search over topic pages. The vault may be edited directly in
+ * Obsidian, so every query rebuilds from disk rather than serving stale data.
  */
 
 import type { VaultStore } from "./store";
@@ -47,13 +46,9 @@ const TAG_BOOST = 2;
 const SNIPPET_CHARS = 240;
 
 export class VaultIndex {
-	private docs: Doc[] | undefined; // undefined = dirty
+	private docs: Doc[] = [];
 
-	constructor(private readonly store: VaultStore) {
-		store.onChange(() => {
-			this.docs = undefined;
-		});
-	}
+	constructor(private readonly store: VaultStore) {}
 
 	async rebuild(): Promise<number> {
 		const docs: Doc[] = [];
@@ -78,7 +73,7 @@ export class VaultIndex {
 	}
 
 	async search(query: string, limit = 8): Promise<SearchHit[]> {
-		const docs = this.docs ?? (await this.rebuild(), this.docs ?? []);
+		const docs = (await this.rebuild(), this.docs);
 		const queryTokens = [...new Set(tokenize(query))];
 		if (!queryTokens.length) return [];
 
@@ -94,7 +89,7 @@ export class VaultIndex {
 			hits.push({ path: doc.path, title: doc.title, snippet: snippetFor(doc.body, queryTokens), score, related: doc.links });
 		}
 		hits.sort((a, b) => b.score - a.score);
-		return hits.slice(0, limit);
+		return hits.slice(0, Math.max(0, limit));
 	}
 }
 

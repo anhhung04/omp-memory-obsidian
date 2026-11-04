@@ -11,8 +11,8 @@
  * sessions rebound to the same process cannot interleave writes to a page.
  */
 
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface PageMeta {
 	title: string;
@@ -239,10 +239,20 @@ export class VaultStore {
 		return p;
 	}
 
+	private async assertInsideVault(path: string): Promise<void> {
+		const [root, target] = await Promise.all([realpath(this.root), realpath(path)]);
+		const rel = relative(root, target);
+		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+			throw new Error(`path escapes vault root: ${path}`);
+		}
+	}
+
 	async readPage(rel: string): Promise<Page | undefined> {
+		const target = this.abs(rel);
 		let raw: string;
 		try {
-			raw = await readFile(this.abs(rel), "utf8");
+			await this.assertInsideVault(target);
+			raw = await readFile(target, "utf8");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			throw error;
@@ -253,6 +263,7 @@ export class VaultStore {
 	private async writeUnlocked(rel: string, meta: PageMeta, body: string): Promise<void> {
 		const target = this.abs(rel);
 		await mkdir(dirname(target), { recursive: true });
+		await this.assertInsideVault(dirname(target));
 		const tmp = `${target}.tmp-${process.pid}`;
 		await writeFile(tmp, serializePage(meta, body), "utf8");
 		await rename(tmp, target);
@@ -266,7 +277,9 @@ export class VaultStore {
 	async deletePage(rel: string): Promise<boolean> {
 		return withLock(rel, async () => {
 			try {
-				await rm(this.abs(rel));
+				const target = this.abs(rel);
+				await this.assertInsideVault(target);
+				await rm(target);
 				this.emit(rel);
 				return true;
 			} catch (error) {

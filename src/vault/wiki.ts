@@ -12,20 +12,23 @@ import { slugify, type VaultStore } from "./store";
 export const INDEX_FILE = "INDEX.md";
 export const TOPICS_PREFIX = "topics/";
 
-/** Unique lowercase slugs referenced by `[[slug]]` / `[[slug|label]]` links. */
+/** Unique lowercase topic slugs referenced by Obsidian `[[target|label]]` links. */
 export function extractLinks(body: string): string[] {
 	const out = new Set<string>();
 	for (const match of body.matchAll(/\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)) {
-		const slug = match[1].trim().toLowerCase();
-		if (slug) out.add(slug);
+		const rawTarget = match[1].trim().replaceAll("\\", "/").split("/").pop()?.replace(/\.md$/i, "") ?? "";
+		if (rawTarget) out.add(slugify(rawTarget));
 	}
 	return [...out];
 }
 
-/** Resolve a user-supplied reference — title or path — to a vault-relative path. */
+/** Resolve a concept title or supported vault page path; reject other paths. */
 export function pagePath(ref: string): string {
 	const trimmed = ref.trim().replace(/^\.\//, "");
-	return trimmed.endsWith(".md") ? trimmed : `${TOPICS_PREFIX}${slugify(trimmed)}.md`;
+	if (!trimmed) throw new Error("page reference must not be empty");
+	if (!trimmed.endsWith(".md")) return `${TOPICS_PREFIX}${slugify(trimmed)}.md`;
+	if (trimmed === INDEX_FILE || /^topics\/[a-z0-9]+(?:-[a-z0-9]+)*\.md$/i.test(trimmed)) return trimmed;
+	throw new Error(`unsupported wiki page path: ${ref}`);
 }
 
 /** Slugs only make sense for topic pages; anything else falls back to its own slug. */

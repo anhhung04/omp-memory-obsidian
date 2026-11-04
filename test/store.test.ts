@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePage, serializePage, slugify, VaultStore } from "../src/vault/store";
@@ -122,6 +122,21 @@ describe("safety", () => {
 	test("rejects paths escaping the vault", async () => {
 		await expect(store.readPage("../../etc/passwd")).rejects.toThrow("escapes vault");
 		await expect(store.writePage("../evil.md", { title: "x", created: "", updated: "" }, "x")).rejects.toThrow("escapes vault");
+	});
+	test("rejects symlinked files and directories that escape the vault", async () => {
+		const outside = await mkdtemp(join(tmpdir(), "vault-outside-"));
+		try {
+			await Bun.write(join(outside, "secret.md"), "outside secret");
+			await Bun.write(join(outside, "marker"), "keep");
+			await symlink(join(outside, "secret.md"), join(dir, "topics", "linked.md"));
+			await symlink(outside, join(dir, "linked-dir"));
+			await expect(store.readPage("topics/linked.md")).rejects.toThrow("escapes vault");
+			await expect(store.writePage("linked-dir/evil.md", { title: "x", created: "", updated: "" }, "x")).rejects.toThrow("escapes vault");
+			await expect(store.deletePage("topics/linked.md")).rejects.toThrow("escapes vault");
+			expect(await readFile(join(outside, "secret.md"), "utf8")).toBe("outside secret");
+		} finally {
+			await rm(outside, { recursive: true, force: true });
+		}
 	});
 
 	test("listPages skips dotfiles and non-markdown", async () => {
