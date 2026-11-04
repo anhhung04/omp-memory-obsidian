@@ -32,12 +32,12 @@ describe("isWSL", () => {
 describe("defaultVaultRoot", () => {
 	test("no WSL markers on bare Linux → agent memories dir", () => {
 		if (isWSL()) return; // genuinely under WSL: nothing to assert here
-		expect(defaultVaultRoot()).toBe(join(process.env.HOME ?? "", ".omp", "agent", "memory-vault"));
+		expect(defaultVaultRoot()).toBe(join(process.env.HOME ?? "", ".omp", "agent", "agent-wiki-vault"));
 	});
 
 	test("WSL without drvfs falls back to Linux home, never guesses /mnt/c", () => {
 		if (existsSync("/mnt/c")) return; // host has drvfs; this fallback is covered by manual WSL verification
 		process.env.WSL_DISTRO_NAME = "Ubuntu";
-		expect(defaultVaultRoot()).toBe(join(process.env.HOME ?? "", ".omp", "agent", "memory-vault"));
+		expect(defaultVaultRoot()).toBe(join(process.env.HOME ?? "", ".omp", "agent", "agent-wiki-vault"));
 	});
 });

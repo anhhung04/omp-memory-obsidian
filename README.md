@@ -54,13 +54,13 @@ Then open the vault in Obsidian: **Open folder as vault** → the vault root bel
 | `OMP_MEMORY_VAULT` | Vault root. The name predates the wiki reframe and is kept so existing vaults are not orphaned. |
 | `OMP_MEMORY_WINDOWS_USER` | Windows profile name for the WSL default root, when it differs from the Linux user. |
 
-Vault root resolution: `OMP_MEMORY_VAULT` → `<cwd>/.omp/memory-vault` if it exists (per-project vault) → platform default.
+Vault root resolution: `OMP_MEMORY_VAULT` → `<cwd>/.omp/agent-wiki-vault` if it exists (per-project vault) → platform default.
 
 Platform default:
 
-- **Native Windows** → `%USERPROFILE%\Documents\omp-memory-vault`
-- **WSL** → `C:\Users\<user>\Documents\omp-memory-vault` (via `/mnt/c`, so Windows-side Obsidian opens it as a normal vault). If `/mnt/c` or the profile isn't reachable, it falls back to the Linux home.
-- **Linux/macOS** → `~/.omp/agent/memory-vault`
+- **Native Windows** → `%USERPROFILE%\Documents\agent-wiki-vault`
+- **WSL** → `C:\Users\<user>\Documents\agent-wiki-vault` (via `/mnt/c`, so Windows-side Obsidian opens it as a normal vault). If `/mnt/c` or the profile isn't reachable, it falls back to the Linux home.
+- **Linux/macOS** → `~/.omp/agent/agent-wiki-vault`
 
 Existing vaults are never moved — this only selects the default for a fresh root.
 

@@ -3,7 +3,7 @@
  *
  * On WSL, a vault under the Linux home is invisible to Windows-side
  * Obsidian, so the default moves to the Windows user profile via drvfs
- * (C:\Users\<user>\Documents\omp-memory-vault). Detection is lazy and
+ * (C:\Users\<user>\Documents\agent-wiki-vault). Detection is lazy and
  * zero-cost on native Linux/macOS.
  *
  * Caveats of /mnt/c (drvfs/9P), accepted by design:
@@ -42,22 +42,22 @@ export function isWSL(): boolean {
 
 /**
  * Default vault root for the current platform.
- *  - Native Windows → %USERPROFILE%\Documents\omp-memory-vault
- *  - WSL  → /mnt/c/Users/<user>/Documents/omp-memory-vault (drvfs only; no
+ *  - Native Windows → %USERPROFILE%\Documents\agent-wiki-vault
+ *  - WSL  → /mnt/c/Users/<user>/Documents/agent-wiki-vault (drvfs only; no
  *    /mnt/c means fall through to the Linux home)
- *  - else → ~/.omp/agent/memory-vault
+ *  - else → ~/.omp/agent/agent-wiki-vault
  */
 export function defaultVaultRoot(): string {
 	if (process.platform === "win32") {
 		const base = process.env.USERPROFILE?.trim() || homedir();
-		return join(base, "Documents", "omp-memory-vault");
+		return join(base, "Documents", "agent-wiki-vault");
 	}
 	if (isWSL()) {
 		const user = windowsUserName();
 		const documents = user ? `/mnt/c/Users/${user}/Documents` : undefined;
 		if (documents && existsSync("/mnt/c") && existsSync(documents)) {
-			return join(documents, "omp-memory-vault");
+			return join(documents, "agent-wiki-vault");
 		}
 	}
-	return join(homedir(), ".omp", "agent", "memory-vault");
+	return join(homedir(), ".omp", "agent", "agent-wiki-vault");
 }

@@ -14,14 +14,13 @@
  *
  * Vault root resolution (first match wins):
  *   1. OMP_MEMORY_VAULT env var
- *   2. <cwd>/.omp/memory-vault when that directory already exists
- *   3. Default root — native Windows: %USERPROFILE%\Documents\omp-memory-vault;
- *      under WSL: C:\Users\<user>\Documents\omp-memory-vault via drvfs so
- *      Windows Obsidian can open it; elsewhere ~/.omp/agent/memory-vault
+ *   2. <cwd>/.omp/agent-wiki-vault when that directory already exists
+ *   3. Default root — native Windows: %USERPROFILE%\Documents\agent-wiki-vault;
+ *      under WSL: C:\Users\<user>\Documents\agent-wiki-vault via drvfs so
+ *      Windows Obsidian can open it; elsewhere ~/.omp/agent/agent-wiki-vault
  *      (created on demand). Set OMP_MEMORY_WINDOWS_USER when the Linux user
- *      name differs from the Windows profile folder name. The variable and
- *      directory names predate the wiki reframe and are kept so existing
- *      vaults are not orphaned.
+ *      name differs from the Windows profile folder name. The env var names
+ *      predate the wiki reframe and are kept so existing configs keep working.
  *
  * Vault runtimes are keyed by vault root and shared across rebound sessions.
  */
@@ -67,7 +66,7 @@ interface BacklinksParams {
 function resolveVaultRoot(cwd: string): string {
 	const env = process.env.OMP_MEMORY_VAULT?.trim();
 	if (env) return resolve(env.replace(/^~(?=\/|$)/, homedir()));
-	const projectVault = join(cwd, ".omp", "memory-vault");
+	const projectVault = join(cwd, ".omp", "agent-wiki-vault");
 	if (existsSync(projectVault)) return projectVault;
 	return defaultVaultRoot();
 }
