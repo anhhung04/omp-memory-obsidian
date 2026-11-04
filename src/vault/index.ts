@@ -5,7 +5,7 @@
  */
 
 import type { VaultStore } from "./store";
-import { extractLinks } from "./wiki";
+import { extractLinks, TOPICS_PREFIX } from "./wiki";
 
 export interface SearchHit {
 	path: string;
@@ -58,7 +58,9 @@ export class VaultIndex {
 	async rebuild(): Promise<number> {
 		const docs: Doc[] = [];
 		for (const path of await this.store.listPages()) {
-			if (path === "MEMORY.md") continue;
+			// topics/ is the wiki; INDEX.md is generated from it, so indexing it
+			// would duplicate every title in the results.
+			if (!path.startsWith(TOPICS_PREFIX) || !path.endsWith(".md")) continue;
 			const page = await this.store.readPage(path);
 			if (!page) continue;
 			const tf: Record<string, number> = {};

@@ -1,33 +1,33 @@
 # omp-memory-obsidian
 
-Long-term memory for [omp](https://omp.sh) backed by a plain **Obsidian vault** — the agent maintains a Karpathy-style wiki (`MEMORY.md` index, `[[wiki-linked]]` topic pages, append-only daily logs) that you can read and edit in Obsidian while the agent is not running.
+An Obsidian **wiki** for [omp](https://omp.sh): the agent maintains a vault of one-concept-per-page markdown notes linked with `[[wikilinks]]`, plus an index page it regenerates from them. You read and edit the same files in Obsidian; the agent touches them only when it calls a wiki tool.
 
-This is an **extension package**, not a `memory.backend` value: omp's backend registry is a closed enum, so this package wires the same capabilities through the extension API instead — prompt-time recall injection, turn-cadence retention, memory tools, and a `/vault` command.
+The package name is historical. The wire protocol is a wiki, not a memory store: there is no prompt-time injection, no turn-cadence extraction, and no daily log — an agent that wants something written says so, and a page that already exists is rewritten (consolidated) rather than appended to.
 
-## What it does
+## Tools
 
-| Capability | Mechanism |
+| Tool | Effect |
 |---|---|
-| Recall | `before_agent_start` searches the vault with your prompt and appends ranked hits to the system prompt (cached 5 min) |
-| Retain | every `OMP_MEMORY_RETAIN_EVERY` turns (default 4), a side turn (`runEphemeralTurn`) extracts durable facts from the conversation buffer → daily log + topic pages (importance ≥ 3) |
-| Compaction | `session.compacting` injects the vault's `MEMORY.md` index as summarization context |
-| Tools | `memory_obsidian_search` / `memory_obsidian_save` / `memory_obsidian_edit` — fixed names, collision-free under every `memory.backend` value |
-| Inspect | `/vault stats`, `/vault path`, `/vault reindex`, `/vault sync` (force extraction) |
+| `wiki_write` | Create or replace `topics/<slug>.md` (slug from the title). Same title again updates in place: body replaced, `created` kept, tags merged, `INDEX.md` regenerated. An identical re-write is a no-op. |
+| `wiki_read` | Read a page by concept title (`"omp config"`) or path (`"topics/omp-config.md"`, `"INDEX.md"`). Missing pages are reported explicitly. |
+| `wiki_search` | Ranked full-text search over topic pages, with snippets and the `[[links]]` each hit points at. |
+| `wiki_backlinks` | Pages whose body links `[[page]]` — the wiki's inbound structure. |
+| `/vault` | `stats`, `path`, `reindex` (rebuild the search index and `INDEX.md`). |
 
-`memory_obsidian_edit` accepts `action: "update"` (replace page body) or `"forget"` (delete page), addressed by vault-relative path. Native `invalidate` has no vault equivalent and is not offered.
-
-Auto recall/retain runs only in the main session; subagents share the vault but don't run their own loops. If the host lacks side-turn support, retention degrades to appending the raw excerpt to the daily log. Tool names are fixed (no native-name mimicry): they never shadow `recall`/`retain`/`memory_edit` when a native backend is active, and the memory capability stays obvious from the name.
+No other hooks are installed: the extension registers these tools and the command, and nothing else runs on your behalf.
 
 ## Vault layout
 
 ```
 <vault>/
-  MEMORY.md              # generated index, grouped by tag
-  topics/<slug>.md       # durable pages; repeated facts append dated sections
-  daily/YYYY-MM-DD.md    # append-only capture log
+  INDEX.md              # generated map of content, grouped by first tag
+  topics/<slug>.md      # one page per concept
+  .obsidian/            # created on first use so Obsidian opens the folder as a vault
 ```
 
-Pages carry minimal YAML frontmatter (`title`, `created`, `updated`, `source`, `importance`, `tags`); hand edits in Obsidian (including block-style tag lists) parse fine. All writes are atomic and per-path serialized, so concurrent omp sessions can't interleave a page.
+Pages carry minimal YAML frontmatter (`title`, `created`, `updated`, `tags`). Hand edits in Obsidian parse fine — including block-style tag lists — and unknown frontmatter keys are ignored, so pages written by other tools keep working. Writes are atomic and serialized per path, so concurrent omp sessions cannot interleave a page.
+
+`INDEX.md` is derived: it is regenerated from `topics/` after every write, skipped when nothing changed, and never edited by the agent. `wiki_search` indexes `topics/` only.
 
 ## Install
 
@@ -49,35 +49,32 @@ Then open the vault in Obsidian: **Open folder as vault** → the vault root bel
 
 ## Configuration (env vars)
 
-| Var | Default | Meaning |
-|---|---|---|
-| `OMP_MEMORY_VAULT` | see below | Vault root |
-| `OMP_MEMORY_AUTO_RECALL` | `true` | Inject recall on prompts |
-| `OMP_MEMORY_RECALL_LIMIT` | `5` | Max pages injected per prompt |
-| `OMP_MEMORY_AUTO_RETAIN` | `true` | Extract memories automatically |
-| `OMP_MEMORY_RETAIN_EVERY` | `4` | Turns between extractions |
+| Var | Meaning |
+|---|---|
+| `OMP_MEMORY_VAULT` | Vault root. The name predates the wiki reframe and is kept so existing vaults are not orphaned. |
+| `OMP_MEMORY_WINDOWS_USER` | Windows profile name for the WSL default root, when it differs from the Linux user. |
 
 Vault root resolution: `OMP_MEMORY_VAULT` → `<cwd>/.omp/memory-vault` if it exists (per-project vault) → platform default.
 
 Platform default:
 
 - **Native Windows** → `%USERPROFILE%\Documents\omp-memory-vault`
-- **WSL** → `C:\Users\<user>\Documents\omp-memory-vault` (via `/mnt/c`, so Windows-side Obsidian opens it as a normal vault). The Windows user name is taken from `OMP_MEMORY_WINDOWS_USER`, else `USERPROFILE`, else the Linux `USER`. If `/mnt/c` or the profile isn't reachable, it falls back to the Linux home. Note: drvfs/9P doesn't deliver file-watch events into WSL, so Obsidian's graph may need a manual refresh after agent writes; our own search index doesn't rely on watchers. Existing vaults are never moved — this only selects the default for a fresh vault.
+- **WSL** → `C:\Users\<user>\Documents\omp-memory-vault` (via `/mnt/c`, so Windows-side Obsidian opens it as a normal vault). If `/mnt/c` or the profile isn't reachable, it falls back to the Linux home.
 - **Linux/macOS** → `~/.omp/agent/memory-vault`
+
+Existing vaults are never moved — this only selects the default for a fresh root.
 
 ## Develop
 
 ```sh
 bun install
-bun test          # vault engine + extraction parsing
+bun test          # vault engine, wiki index/backlinks, search
 bun run typecheck
+bun run smoke     # end-to-end: drives the registered tool handlers on a temp vault
 ```
+
+`bun run smoke` is the acceptance probe: it registers the extension through a stub `ExtensionAPI`, asserts the tool set is exactly `wiki_write`/`wiki_read`/`wiki_search`/`wiki_backlinks` with zero event hooks, writes two linked notes, checks search and backlinks resolve, and proves identical re-writes leave the vault byte-identical.
 
 ## License
 
 [PolyForm Noncommercial 1.0.0](./LICENSE) — free for personal use, research, hobby projects, education, charities, and government; commercial use is not permitted. Required Notice: Copyright 2026 hung hoang (https://github.com/anhhung04).
-
-## Roadmap
-
-- Pluggable embeddings for semantic recall (FTS only today)
-- Core `MemoryBackend` PR to oh-my-pi so `/memory *` commands and `ctx.memory` route here — the `src/vault/` engine is backend-agnostic by design

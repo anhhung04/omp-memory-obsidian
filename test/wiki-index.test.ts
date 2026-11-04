@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VaultIndex } from "../src/vault/index";
 import { VaultStore } from "../src/vault/store";
-import { extractLinks, rebuildMasterIndex } from "../src/vault/wiki";
+import { backlinks, extractLinks, INDEX_FILE, pagePath, pageSlug, rebuildIndex } from "../src/vault/wiki";
 
 let dir: string;
 let store: VaultStore;
@@ -25,53 +25,114 @@ describe("extractLinks", () => {
 		const links = extractLinks("See [[Omp-Config|the config]] and [[omp-config]] plus [[other]]. Not [single] brackets.");
 		expect(links).toEqual(["omp-config", "other"]);
 	});
+
+	test("ignores empty and whitespace-only links", () => {
+		expect(extractLinks("[[  ]] and [[]]")).toEqual([]);
+	});
 });
 
-describe("rebuildMasterIndex", () => {
-	test("groups topics by first tag, excludes daily logs", async () => {
-		await store.upsertTopic({ slug: "b-topic", title: "B topic", body: "x", tags: ["beta"] });
-		await store.upsertTopic({ slug: "a-topic", title: "A topic", body: "x", tags: ["alpha"] });
-		await store.upsertTopic({ slug: "no-tag", title: "No tag", body: "x" });
-		await store.appendDaily("daily noise", new Date());
+describe("page references", () => {
+	test("titles and paths resolve to topic pages", () => {
+		expect(pagePath("Omp Config")).toBe("topics/omp-config.md");
+		expect(pagePath("topics/omp-config.md")).toBe("topics/omp-config.md");
+		expect(pagePath("./topics/omp-config.md")).toBe("topics/omp-config.md");
+		expect(pagePath(INDEX_FILE)).toBe("INDEX.md");
+	});
 
-		const count = await rebuildMasterIndex(store);
-		expect(count).toBe(3);
+	test("slugs are derived from topic paths and titles", () => {
+		expect(pageSlug("Omp Config")).toBe("omp-config");
+		expect(pageSlug("topics/omp-config.md")).toBe("omp-config");
+		expect(pageSlug("INDEX.md")).toBe("index-md");
+	});
+});
 
-		const master = await store.readPage("MEMORY.md");
-		expect(master?.body).toContain("## alpha\n\n- [[a-topic]] — A topic");
-		expect(master?.body).toContain("## beta\n\n- [[b-topic]] — B topic");
-		expect(master?.body).toContain("## untagged\n\n- [[no-tag]] — No tag");
-		expect(master?.body).not.toContain("daily noise");
+describe("rebuildIndex", () => {
+	test("groups topics by first tag and lists every page once", async () => {
+		await store.writeTopic({ title: "B Topic", body: "x", tags: ["beta"] });
+		await store.writeTopic({ title: "A Topic", body: "x", tags: ["alpha"] });
+		await store.writeTopic({ title: "No Tag", body: "x" });
+
+		expect(await rebuildIndex(store)).toBe(3);
+		const master = await store.readPage(INDEX_FILE);
+		const body = master?.body ?? "";
+		expect(body).toContain("## alpha\n\n- [[a-topic]] — A Topic");
+		expect(body).toContain("## beta\n\n- [[b-topic]] — B Topic");
+		expect(body).toContain("## untagged\n\n- [[no-tag]] — No Tag");
+		for (const slug of ["a-topic", "b-topic", "no-tag"]) {
+			expect(body.split(`[[${slug}]]`)).toHaveLength(2);
+		}
+	});
+
+	test("regenerating an unchanged index does not rewrite the file", async () => {
+		await store.writeTopic({ title: "A Topic", body: "x", tags: ["alpha"] });
+		await rebuildIndex(store);
+		const before = await readFile(join(dir, INDEX_FILE), "utf8");
+		await rebuildIndex(store);
+		expect(await readFile(join(dir, INDEX_FILE), "utf8")).toBe(before);
+	});
+
+	test("reflects write and delete", async () => {
+		await store.writeTopic({ title: "A Topic", body: "x" });
+		await store.writeTopic({ title: "B Topic", body: "x" });
+		await rebuildIndex(store);
+		await store.deletePage("topics/b-topic.md");
+		expect(await rebuildIndex(store)).toBe(1);
+		expect((await store.readPage(INDEX_FILE))?.body).not.toContain("b-topic");
+	});
+});
+
+describe("backlinks", () => {
+	test("lists pages linking a concept, excluding the page itself", async () => {
+		await store.writeTopic({ title: "Alpha", body: "Alpha is the base. See [[alpha]]." });
+		await store.writeTopic({ title: "Beta", body: "Depends on [[alpha|the alpha page]]." });
+		await store.writeTopic({ title: "Gamma", body: "Unrelated." });
+
+		const inbound = await backlinks(store, "alpha");
+		expect(inbound.map(link => link.path)).toEqual(["topics/beta.md"]);
+		expect(inbound[0]?.title).toBe("Beta");
+		expect(inbound[0]?.snippet).toBe("Depends on [[alpha|the alpha page]].");
+	});
+
+	test("accepts titles and paths, and reports nothing for unlinked pages", async () => {
+		await store.writeTopic({ title: "Beta", body: "Links [[Alpha]]." });
+		expect((await backlinks(store, "topics/alpha.md")).map(link => link.slug)).toEqual(["beta"]);
+		expect(await backlinks(store, "gamma")).toEqual([]);
 	});
 });
 
 describe("VaultIndex.search", () => {
 	test("title match outranks body-only mention", async () => {
-		await store.upsertTopic({ slug: "mnemopi", title: "Mnemopi backend", body: "SQLite memory.", tags: ["memory"] });
-		await store.upsertTopic({ slug: "other", title: "Other notes", body: "mnemopi mnemopi mnemopi mentioned often." });
+		await store.writeTopic({ title: "Mnemopi Backend", body: "SQLite storage.", tags: ["storage"] });
+		await store.writeTopic({ title: "Other Notes", body: "mnemopi mnemopi mnemopi mentioned often." });
 
 		const hits = await index.search("mnemopi");
-		expect(hits[0]?.path).toBe("topics/mnemopi.md");
+		expect(hits[0]?.path).toBe("topics/mnemopi-backend.md");
 	});
 
 	test("snippet contains the matched token; related links are surfaced", async () => {
-		await store.upsertTopic({ slug: "vault", title: "Vault", body: "Stores memories. See [[mnemopi]]." });
-		const hits = await index.search("memories");
-		expect(hits[0]?.snippet).toContain("memories");
+		await store.writeTopic({ title: "Vault", body: "Stores pages. See [[mnemopi]]." });
+		const hits = await index.search("stores");
+		expect(hits[0]?.snippet).toContain("Stores");
 		expect(hits[0]?.related).toEqual(["mnemopi"]);
 	});
 
 	test("reflects writes without manual rebuild (store onChange invalidation)", async () => {
-		await store.upsertTopic({ slug: "one", title: "One", body: "alpha" });
+		await store.writeTopic({ title: "One", body: "alpha" });
 		expect((await index.search("alpha")).length).toBe(1);
-		await store.upsertTopic({ slug: "two", title: "Two", body: "beta" });
+		await store.writeTopic({ title: "Two", body: "beta" });
 		expect((await index.search("beta")).length).toBe(1);
 		await store.deletePage("topics/one.md");
 		expect((await index.search("alpha")).length).toBe(0);
 	});
 
+	test("does not index the generated index page", async () => {
+		await store.writeTopic({ title: "Alpha", body: "x" });
+		await rebuildIndex(store);
+		expect((await index.search("wiki index")).map(hit => hit.path)).toEqual([]);
+	});
+
 	test("stopword-only query matches nothing", async () => {
-		await store.upsertTopic({ slug: "one", title: "One", body: "the and for" });
+		await store.writeTopic({ title: "One", body: "the and for" });
 		expect(await index.search("the and for")).toEqual([]);
 	});
 });

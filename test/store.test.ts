@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePage, serializePage, slugify, VaultStore } from "../src/vault/store";
@@ -22,9 +23,7 @@ describe("frontmatter codec", () => {
 			title: 'He said "hi": a story',
 			created: "2026-10-21T10:00:00.000Z",
 			updated: "2026-10-21T11:00:00.000Z",
-			source: "retain",
-			importance: 4,
-			tags: ["omp", "memory, with comma"],
+			tags: ["omp", "wiki, with comma"],
 		};
 		const page = parsePage("topics/x.md", serializePage(meta, "# Body\n\ntext\n"));
 		expect(page.meta).toEqual(meta);
@@ -43,6 +42,13 @@ describe("frontmatter codec", () => {
 		expect(page.body).toBe("# Just markdown\n");
 		expect(page.meta.title).toBe("topics/x.md");
 	});
+
+	test("ignores frontmatter keys this version does not own", () => {
+		const raw = "---\ntitle: X\nsource: retain\nimportance: 4\ntags: [a]\n---\n\nbody\n";
+		const page = parsePage("topics/x.md", raw);
+		expect(page.meta.title).toBe("X");
+		expect(page.meta.tags).toEqual(["a"]);
+	});
 });
 
 describe("slugify", () => {
@@ -52,49 +58,63 @@ describe("slugify", () => {
 	});
 });
 
-describe("upsertTopic", () => {
-	test("creates, merges with dated section, dedupes identical content", async () => {
-		const first = await store.upsertTopic({ slug: "omp-config", title: "Omp config", body: "Uses YAML.", tags: ["omp"], importance: 3 });
-		expect(first.created).toBe(true);
+describe("open", () => {
+	test("creates topics/ and an Obsidian vault marker", () => {
+		expect(existsSync(join(dir, "topics"))).toBe(true);
+		expect(existsSync(join(dir, ".obsidian", "app.json"))).toBe(true);
+	});
 
-		const later = new Date(Date.now() + 60_000);
-		const second = await store.upsertTopic(
-			{ slug: "omp-config", title: "Omp config", body: "Settings live in config.yml.", tags: ["config"], importance: 5 },
-			later,
-		);
-		expect(second.merged).toBe(true);
-
-		const page = await store.readPage("topics/omp-config.md");
-		expect(page?.body).toContain("Uses YAML.");
-		expect(page?.body).toContain(`## ${later.toISOString().slice(0, 10)}`);
-		expect(page?.body).toContain("Settings live in config.yml.");
-		expect(page?.meta.tags).toEqual(["omp", "config"]);
-		expect(page?.meta.importance).toBe(5);
-		expect(page?.meta.created).not.toBe(page?.meta.updated);
-
-		const dupe = await store.upsertTopic({ slug: "omp-config", title: "Omp config", body: "Settings live in config.yml." });
-		expect(dupe.merged).toBe(false);
-		const after = await store.readPage("topics/omp-config.md");
-		expect(after?.body.match(/Settings live in config\.yml\./g)).toHaveLength(1);
+	test("does not overwrite an existing Obsidian config", async () => {
+		const config = join(dir, ".obsidian", "app.json");
+		await Bun.write(config, '{"legacyEditor":true}\n');
+		await VaultStore.open(dir);
+		expect(await readFile(config, "utf8")).toBe('{"legacyEditor":true}\n');
 	});
 });
 
-describe("appendDaily", () => {
-	test("creates today's log, then appends under new headings", async () => {
-		const now = new Date("2026-10-21T12:30:00.000Z");
-		const rel = await store.appendDaily("first entry", now);
-		expect(rel).toBe("daily/2026-10-21.md");
-		await store.appendDaily("second entry", new Date("2026-10-21T13:45:00.000Z"));
-		const page = await store.readPage(rel);
-		expect(page?.body).toContain("### 12:30\nfirst entry");
-		expect(page?.body).toContain("### 13:45\nsecond entry");
+describe("writeTopic", () => {
+	test("creates one page per concept with frontmatter", async () => {
+		const at = new Date("2026-10-21T10:00:00.000Z");
+		const result = await store.writeTopic({ title: "Omp Config", body: "Settings live in config.yml.", tags: ["omp"] }, at);
+		expect(result).toEqual({ path: "topics/omp-config.md", slug: "omp-config", created: true, changed: true });
+
+		const page = await store.readPage(result.path);
+		expect(page?.meta.title).toBe("Omp Config");
+		expect(page?.meta.created).toBe(at.toISOString());
+		expect(page?.meta.updated).toBe(at.toISOString());
+		expect(page?.meta.tags).toEqual(["omp"]);
+		expect(page?.body).toBe("Settings live in config.yml.\n");
 	});
 
-	test("concurrent appends to the same day both land", async () => {
-		const now = new Date("2026-10-21T12:00:00.000Z");
-		await Promise.all([...Array(10)].map((_, i) => store.appendDaily(`entry-${i}`, now)));
-		const page = await store.readPage("daily/2026-10-21.md");
-		for (let i = 0; i < 10; i++) expect(page?.body).toContain(`entry-${i}`);
+	test("rewriting a title replaces the body in place and keeps created", async () => {
+		const first = new Date("2026-10-21T10:00:00.000Z");
+		const later = new Date("2026-10-22T10:00:00.000Z");
+		await store.writeTopic({ title: "Omp Config", body: "First draft.", tags: ["omp"] }, first);
+		const second = await store.writeTopic({ title: "Omp Config", body: "Consolidated page body.", tags: ["config"] }, later);
+
+		expect(second).toEqual({ path: "topics/omp-config.md", slug: "omp-config", created: false, changed: true });
+		const page = await store.readPage(second.path);
+		expect(page?.body).toBe("Consolidated page body.\n");
+		expect(page?.meta.created).toBe(first.toISOString());
+		expect(page?.meta.updated).toBe(later.toISOString());
+		expect(page?.meta.tags).toEqual(["config", "omp"]);
+		expect((await store.listPages()).filter(path => path.startsWith("topics/"))).toHaveLength(1);
+	});
+
+	test("identical re-write is a no-op", async () => {
+		await store.writeTopic({ title: "Omp Config", body: "Same body.", tags: ["omp"] });
+		const before = await readFile(join(dir, "topics/omp-config.md"), "utf8");
+		const again = await store.writeTopic({ title: "Omp Config", body: "  Same body.  ", tags: ["omp"] });
+
+		expect(again.changed).toBe(false);
+		expect(await readFile(join(dir, "topics/omp-config.md"), "utf8")).toBe(before);
+	});
+
+	test("titles differing only in punctuation share a page", async () => {
+		await store.writeTopic({ title: "OMP Config!", body: "One." });
+		const other = await store.writeTopic({ title: "omp  config", body: "Two." });
+		expect(other.path).toBe("topics/omp-config.md");
+		expect(await store.listPages()).toEqual(["topics/omp-config.md"]);
 	});
 });
 
@@ -105,14 +125,13 @@ describe("safety", () => {
 	});
 
 	test("listPages skips dotfiles and non-markdown", async () => {
-		await store.upsertTopic({ slug: "a", title: "A", body: "body a" });
-		await store.appendDaily("log", new Date());
-		const pages = await store.listPages();
-		expect(pages).toEqual(["daily/" + new Date().toISOString().slice(0, 10) + ".md", "topics/a.md"]);
+		await store.writeTopic({ title: "A", body: "body a" });
+		await Bun.write(join(dir, "notes.txt"), "not a page");
+		expect(await store.listPages()).toEqual(["topics/a.md"]);
 	});
 
 	test("deletePage reports existence", async () => {
-		await store.upsertTopic({ slug: "gone", title: "Gone", body: "x" });
+		await store.writeTopic({ title: "Gone", body: "x" });
 		expect(await store.deletePage("topics/gone.md")).toBe(true);
 		expect(await store.deletePage("topics/gone.md")).toBe(false);
 	});

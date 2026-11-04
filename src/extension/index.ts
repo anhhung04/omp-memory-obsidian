@@ -1,26 +1,29 @@
 /**
- * omp-memory-obsidian — Obsidian-vault long-term memory for omp.
+ * omp-memory-obsidian — an Obsidian wiki the agent maintains through explicit tools.
  *
- * - before_agent_start → recall relevant pages into the system prompt
- * - message_end/turn_end → buffer conversation, extract durable memories every
- *   OMP_MEMORY_RETAIN_EVERY turns via a side turn, write to the vault
- * - session.compacting → vault index as compaction context
- * - tools: memory_obsidian_search / memory_obsidian_save / memory_obsidian_edit
- *   (fixed names: collision-free under every memory.backend value)
- * - command: /vault stats | path | reindex | sync
+ * Registered surface:
+ *   wiki_write      create/replace one concept page (topics/<slug>.md), rebuild INDEX.md
+ *   wiki_read       read a page by title or vault-relative path
+ *   wiki_search     full-text search over topic pages
+ *   wiki_backlinks  list pages whose body links [[page]]
+ *   /vault          stats | path | reindex
+ *
+ * No event handlers are installed: nothing is recalled, injected, or written
+ * unless the model calls a tool, so the vault stays exactly what a human sees
+ * in Obsidian.
  *
  * Vault root resolution (first match wins):
  *   1. OMP_MEMORY_VAULT env var
  *   2. <cwd>/.omp/memory-vault when that directory already exists
- *   3. Default root — native Windows: %USERPROFILE%\Documents\
- *      omp-memory-vault; under WSL: C:\Users\<user>\Documents\
- *      omp-memory-vault via drvfs so Windows Obsidian can open it;
- *      elsewhere ~/.omp/agent/memory-vault (created on demand).
- *      Set OMP_MEMORY_WINDOWS_USER when the Linux user name differs from
- *      the Windows profile folder name.
+ *   3. Default root — native Windows: %USERPROFILE%\Documents\omp-memory-vault;
+ *      under WSL: C:\Users\<user>\Documents\omp-memory-vault via drvfs so
+ *      Windows Obsidian can open it; elsewhere ~/.omp/agent/memory-vault
+ *      (created on demand). Set OMP_MEMORY_WINDOWS_USER when the Linux user
+ *      name differs from the Windows profile folder name. The variable and
+ *      directory names predate the wiki reframe and are kept so existing
+ *      vaults are not orphaned.
  *
- * Vault runtimes are keyed by vault root and shared across rebound sessions;
- * auto recall/retain runs only for the main agent.
+ * Vault runtimes are keyed by vault root and shared across rebound sessions.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -29,17 +32,14 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { VaultIndex } from "../vault/index";
 import { defaultVaultRoot } from "../vault/platform";
-import { slugify, VaultStore } from "../vault/store";
-import { rebuildMasterIndex } from "../vault/wiki";
-import { buildRecallBlock } from "./recall";
-import { RetainLoop } from "./retain";
-import { TOOL_EDIT, TOOL_SAVE, TOOL_SEARCH } from "./tools";
+import { VaultStore } from "../vault/store";
+import { backlinks, extractLinks, INDEX_FILE, pagePath, pageSlug, rebuildIndex } from "../vault/wiki";
+import { TOOL_BACKLINKS, TOOL_READ, TOOL_SEARCH, TOOL_WRITE } from "./tools";
 
 interface VaultRuntime {
 	root: string;
 	store: VaultStore;
 	index: VaultIndex;
-	retain: RetainLoop;
 }
 
 /** Shared across rebound subagent sessions — see extension loader semantics. */
@@ -48,24 +48,21 @@ const runtimes = new Map<string, VaultRuntime>();
 // Tool execute() params are validated against the omptype schema by the host
 // before dispatch; the zod shim's Static<> resolves unknown, so annotate the
 // validated shapes directly.
+interface WriteParams {
+	title: string;
+	content: string;
+	tags?: string[];
+}
+interface ReadParams {
+	page: string;
+}
 interface SearchParams {
 	query: string;
 	limit?: number;
 }
-interface SaveParams {
-	title: string;
-	content: string;
-	topic?: string;
-	tags?: string[];
-	importance?: number;
+interface BacklinksParams {
+	page: string;
 }
-interface EditParams {
-	path: string;
-	action: string; // "update" | "forget"
-	content?: string;
-}
-
-const COMPACTION_CONTEXT_CAP = 2000;
 
 function resolveVaultRoot(cwd: string): string {
 	const env = process.env.OMP_MEMORY_VAULT?.trim();
@@ -75,219 +72,140 @@ function resolveVaultRoot(cwd: string): string {
 	return defaultVaultRoot();
 }
 
-function envInt(name: string, fallback: number): number {
-	const raw = process.env[name];
-	if (!raw?.trim()) return fallback;
-	const n = Number(raw);
-	return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
-}
-
-function envEnabled(name: string, fallback: boolean): boolean {
-	const raw = process.env[name]?.trim().toLowerCase();
-	if (!raw) return fallback;
-	return raw !== "0" && raw !== "false" && raw !== "off";
-}
-
-export default function obsidianMemory(pi: ExtensionAPI): void {
+export default function obsidianWiki(pi: ExtensionAPI): void {
 	const z = pi.zod;
-	pi.setLabel("Obsidian memory");
+	pi.setLabel("Obsidian wiki");
 
 	async function getRuntime(ctx: ExtensionContext): Promise<VaultRuntime> {
 		const root = resolveVaultRoot(ctx.cwd);
 		const existing = runtimes.get(root);
 		if (existing) return existing;
 		const store = await VaultStore.open(root);
-		const runtime: VaultRuntime = {
-			root,
-			store,
-			index: new VaultIndex(store),
-			retain: new RetainLoop(store, (message, context) => pi.logger.warn(message, context)),
-		};
+		const runtime: VaultRuntime = { root, store, index: new VaultIndex(store) };
 		runtimes.set(root, runtime);
 		return runtime;
 	}
 
 	pi.registerTool({
-		name: TOOL_SEARCH,
-		label: "Memory Search",
+		name: TOOL_WRITE,
+		label: "Wiki Write",
 		description:
-			"Search the agent's long-term memory (persistent Obsidian wiki: topic pages and daily logs). Use before answering questions about prior decisions, user preferences, environment facts, or past sessions. Returns ranked hits with vault-relative paths; read full pages with the read tool.",
+			"Create or replace one concept page in the Obsidian wiki (topics/<slug>.md, slug derived from the title). Writing the same title again updates that page in place: the body is replaced, `created` is kept, tags are merged, and INDEX.md is regenerated. Keep one concept per page and link related concepts with [[slug]] inside the content; dangling links are fine. An identical re-write is a no-op.",
 		parameters: z.object({
-			query: z.string().describe("Search query — keywords, topic names, tags"),
+			title: z.string().describe("Concept title; the page slug is derived from it"),
+			content: z.string().describe("Full markdown body for the page, [[wikilinks]] inline"),
+			tags: z.array(z.string()).optional().describe("Tags used to group the page in INDEX.md"),
+		}),
+		async execute(_toolCallId, params: WriteParams, _signal, _onUpdate, ctx) {
+			const rt = await getRuntime(ctx);
+			const result = await rt.store.writeTopic({ title: params.title, body: params.content, tags: params.tags });
+			const pages = await rebuildIndex(rt.store);
+			const links = extractLinks(params.content);
+			const verb = result.created ? "Created" : result.changed ? "Updated" : "Unchanged";
+			const lines = [`${verb} ${result.path} (${pages} pages in ${INDEX_FILE}).`];
+			if (links.length) lines.push(`Links out: ${links.map(slug => `[[${slug}]]`).join(", ")}.`);
+			return { content: [{ type: "text", text: lines.join("\n") }], details: { ...result, links, pages } };
+		},
+	});
+
+	pi.registerTool({
+		name: TOOL_READ,
+		label: "Wiki Read",
+		description:
+			'Read a wiki page by concept title ("omp config") or vault-relative path ("topics/omp-config.md", "INDEX.md"). Returns the markdown body and frontmatter; a missing page is reported explicitly rather than treated as empty.',
+		parameters: z.object({
+			page: z.string().describe("Concept title or vault-relative path"),
+		}),
+		async execute(_toolCallId, params: ReadParams, _signal, _onUpdate, ctx) {
+			const rt = await getRuntime(ctx);
+			const rel = pagePath(params.page);
+			const page = await rt.store.readPage(rel);
+			if (!page) {
+				return { content: [{ type: "text", text: `No wiki page at ${rel}.` }], details: { found: false, path: rel } };
+			}
+			const meta = [
+				`title: ${page.meta.title}`,
+				page.meta.updated ? `updated: ${page.meta.updated}` : undefined,
+				page.meta.tags?.length ? `tags: ${page.meta.tags.join(", ")}` : undefined,
+			].filter(Boolean);
+			return {
+				content: [{ type: "text", text: page.body }],
+				details: { found: true, path: rel, title: page.meta.title, updated: page.meta.updated, tags: page.meta.tags, frontmatter: meta.join("\n") },
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: TOOL_SEARCH,
+		label: "Wiki Search",
+		description:
+			"Search the agent's Obsidian wiki (one page per concept). Use before answering questions about earlier decisions, user preferences, environment facts, or past sessions. Returns ranked hits with vault-relative paths, a snippet, and the [[links]] each page links out to; read full pages with wiki_read.",
+		parameters: z.object({
+			query: z.string().describe("Search query — keywords, concept names, tags"),
 			limit: z.number().optional().describe("Max results, default 8"),
 		}),
 		async execute(_toolCallId, params: SearchParams, _signal, _onUpdate, ctx) {
 			const rt = await getRuntime(ctx);
 			const hits = await rt.index.search(params.query, params.limit ?? 8);
 			if (!hits.length) {
-				return { content: [{ type: "text", text: `No memories match "${params.query}".` }], details: { hits: 0 } };
+				return { content: [{ type: "text", text: `No wiki pages match "${params.query}".` }], details: { hits: 0, paths: [] } };
 			}
 			const text = hits
-				.map((h, i) => `${i + 1}. **${h.title}** — \`${join(rt.root, h.path)}\`\n   ${h.snippet}`)
+				.map((hit, i) => {
+					const seeAlso = hit.related.length ? ` · see also ${hit.related.map(slug => `[[${slug}]]`).join(", ")}` : "";
+					return `${i + 1}. [[${pageSlug(hit.path)}]] — ${hit.title} (\`${hit.path}\`)\n   ${hit.snippet}${seeAlso}`;
+				})
 				.join("\n");
-			return { content: [{ type: "text", text }], details: { hits: hits.length, paths: hits.map(h => h.path) } };
+			return { content: [{ type: "text", text }], details: { hits: hits.length, paths: hits.map(hit => hit.path) } };
 		},
 	});
 
 	pi.registerTool({
-		name: TOOL_SAVE,
-		label: "Memory Save",
+		name: TOOL_BACKLINKS,
+		label: "Wiki Backlinks",
 		description:
-			"Store a durable fact in the agent's long-term memory (persistent Obsidian wiki) — decisions, preferences, constraints, resolved failures, lessons. Always appends to today's daily log; with a topic slug and importance >= 3 it also creates/updates the topic page and rebuilds the wiki index.",
+			"List the pages that link to a concept with [[page]] syntax — the wiki's inbound structure. Use it to see what depends on a page before rewriting or judging its importance.",
 		parameters: z.object({
-			title: z.string().describe("Short title for the memory"),
-			content: z.string().describe("Self-contained fact, 1-4 sentences"),
-			topic: z.string().optional().describe("Stable kebab-case topic slug; omit for marginal items"),
-			tags: z.array(z.string()).optional(),
-			importance: z.number().optional().describe("1-5, default 3; topic pages need >= 3"),
+			page: z.string().describe('Concept title or path, e.g. "omp config" or "topics/omp-config.md"'),
 		}),
-		async execute(_toolCallId, params: SaveParams, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params: BacklinksParams, _signal, _onUpdate, ctx) {
 			const rt = await getRuntime(ctx);
-			const importance = params.importance ?? 3;
-			const dailyPath = await rt.store.appendDaily(`**${params.title}** — ${params.content}`);
-			let topicPath: string | undefined;
-			if (params.topic && importance >= 3) {
-				const result = await rt.store.upsertTopic({
-					slug: slugify(params.topic),
-					title: params.title,
-					body: params.content,
-					tags: params.tags,
-					importance,
-					source: "tool",
-				});
-				topicPath = result.path;
-				await rebuildMasterIndex(rt.store);
+			const slug = pageSlug(params.page);
+			const found = await backlinks(rt.store, params.page);
+			if (!found.length) {
+				return { content: [{ type: "text", text: `No pages link to [[${slug}]].` }], details: { slug, count: 0, paths: [] } };
 			}
-			const where = topicPath ? `daily log (${dailyPath}) and topic page (${topicPath})` : `daily log (${dailyPath})`;
-			return { content: [{ type: "text", text: `Remembered in ${where}.` }], details: { dailyPath, topicPath } };
+			const text = [
+				`${found.length} page${found.length === 1 ? "" : "s"} link to [[${slug}]]:`,
+				...found.map(link => `- [[${link.slug}]] — ${link.title} (\`${link.path}\`)${link.snippet ? `: ${link.snippet}` : ""}`),
+			].join("\n");
+			return { content: [{ type: "text", text }], details: { slug, count: found.length, paths: found.map(link => link.path) } };
 		},
-	});
-
-	pi.registerTool({
-		name: TOOL_EDIT,
-		label: "Memory Edit",
-		description:
-			'Update or forget a long-term memory page by vault-relative path (e.g. topics/omp-config.md, as returned by search). action "update" replaces the page body with content; action "forget" deletes the page.',
-		parameters: z.object({
-			path: z.string().describe("Vault-relative page path"),
-			action: z.string().describe('"update" | "forget"'),
-			content: z.string().optional().describe("New page body for update"),
-		}),
-		async execute(_toolCallId, params: EditParams, _signal, _onUpdate, ctx) {
-			const rt = await getRuntime(ctx);
-			if (params.action === "forget") {
-				const deleted = await rt.store.deletePage(params.path);
-				if (deleted && params.path.startsWith("topics/")) await rebuildMasterIndex(rt.store);
-				const text = deleted ? `Deleted ${params.path}.` : `No page at ${params.path}.`;
-				return { content: [{ type: "text", text }], details: { deleted } };
-			}
-			if (params.action === "update") {
-				if (!params.content?.trim()) {
-					return { content: [{ type: "text", text: 'action "update" requires non-empty content.' }], details: { updated: false } };
-				}
-				const page = await rt.store.readPage(params.path);
-				if (!page) {
-					return { content: [{ type: "text", text: `No page at ${params.path}.` }], details: { updated: false } };
-				}
-				await rt.store.writePage(params.path, { ...page.meta, updated: new Date().toISOString() }, params.content);
-				if (params.path.startsWith("topics/")) await rebuildMasterIndex(rt.store);
-				return { content: [{ type: "text", text: `Updated ${params.path}.` }], details: { updated: true } };
-			}
-			return { content: [{ type: "text", text: `Unknown action "${params.action}" — use "update" or "forget".` }], details: {} };
-		},
-	});
-
-	pi.on("before_agent_start", async (event, ctx) => {
-		if (ctx.agent.kind === "sub") return;
-		if (!envEnabled("OMP_MEMORY_AUTO_RECALL", true)) return;
-		try {
-			const rt = await getRuntime(ctx);
-			const block = await buildRecallBlock(rt.index, event.prompt, {
-				limit: envInt("OMP_MEMORY_RECALL_LIMIT", 5),
-				root: rt.root,
-			});
-			if (!block) return;
-			return { systemPrompt: [...event.systemPrompt, block] };
-		} catch (error) {
-			pi.logger.warn("obsidian-memory recall failed", { error: String(error) });
-			return;
-		}
-	});
-
-	pi.on("session.compacting", async (_event, ctx) => {
-		try {
-			const rt = runtimes.get(resolveVaultRoot(ctx.cwd));
-			if (!rt) return;
-			const master = await rt.store.readPage("MEMORY.md");
-			if (!master) return;
-			const body = master.body.trim();
-			if (!body) return;
-			const clipped = body.length > COMPACTION_CONTEXT_CAP ? `${body.slice(0, COMPACTION_CONTEXT_CAP)}\n…` : body;
-			return { context: [`Long-term memory vault index (${rt.root}) — read pages with the read tool:\n${clipped}`] };
-		} catch {
-			return undefined;
-		}
-	});
-
-	pi.on("message_end", async (event, ctx) => {
-		if (ctx.agent.kind === "sub") return;
-		if (!envEnabled("OMP_MEMORY_AUTO_RETAIN", true)) return;
-		try {
-			const rt = await getRuntime(ctx);
-			rt.retain.recordMessage(event.message);
-		} catch (error) {
-			pi.logger.warn("obsidian-memory buffer failed", { error: String(error) });
-		}
-	});
-
-	pi.on("turn_end", async (event, ctx) => {
-		if (ctx.agent.kind === "sub") return;
-		if (!envEnabled("OMP_MEMORY_AUTO_RETAIN", true)) return;
-		try {
-			const rt = await getRuntime(ctx);
-			rt.retain.onTurnEnd(ctx, event.turnIndex, envInt("OMP_MEMORY_RETAIN_EVERY", 4));
-		} catch (error) {
-			pi.logger.warn("obsidian-memory retain scheduling failed", { error: String(error) });
-		}
-	});
-
-	pi.on("session_shutdown", async (_event, ctx) => {
-		const rt = runtimes.get(resolveVaultRoot(ctx.cwd));
-		if (!rt) return;
-		// ~2 s shutdown budget: flush the raw excerpt only, no LLM call.
-		await rt.retain.flushRaw().catch(() => {});
 	});
 
 	pi.registerCommand("vault", {
-		description: "Obsidian memory vault: /vault stats | path | reindex | sync",
+		description: "Obsidian wiki: /vault stats | path | reindex",
 		handler: async (args, ctx) => {
 			const rt = await getRuntime(ctx);
 			const sub = args.trim().split(/\s+/)[0] || "stats";
 			switch (sub) {
 				case "path": {
-					ctx.ui.notify(`Memory vault: ${rt.root}`, "info");
+					ctx.ui.notify(`Wiki vault: ${rt.root}`, "info");
 					return;
 				}
 				case "stats": {
-					const pages = await rt.store.listPages();
-					const topics = pages.filter(p => p.startsWith("topics/")).length;
-					const daily = pages.filter(p => p.startsWith("daily/")).length;
-					ctx.ui.notify(`Vault ${rt.root}: ${topics} topic pages, ${daily} daily logs`, "info");
+					const pages = (await rt.store.listPages()).filter(path => path.startsWith("topics/"));
+					ctx.ui.notify(`Wiki ${rt.root}: ${pages.length} pages`, "info");
 					return;
 				}
 				case "reindex": {
 					const docs = await rt.index.rebuild();
-					const topics = await rebuildMasterIndex(rt.store);
-					ctx.ui.notify(`Rebuilt search index (${docs} pages) and MEMORY.md (${topics} topics).`, "info");
-					return;
-				}
-				case "sync": {
-					rt.retain.scheduleExtraction(ctx);
-					ctx.ui.notify("Memory extraction scheduled for buffered conversation.", "info");
+					const pages = await rebuildIndex(rt.store);
+					ctx.ui.notify(`Rebuilt search index (${docs} pages) and ${INDEX_FILE} (${pages} pages).`, "info");
 					return;
 				}
 				default:
-					ctx.ui.notify("Usage: /vault stats | path | reindex | sync", "warning");
+					ctx.ui.notify("Usage: /vault stats | path | reindex", "warning");
 			}
 		},
 	});
