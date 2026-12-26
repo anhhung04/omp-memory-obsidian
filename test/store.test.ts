@@ -37,6 +37,21 @@ describe("frontmatter codec", () => {
 		expect(page.body).toBe("body\n");
 	});
 
+	test("parses CRLF frontmatter", () => {
+		const raw = "---\r\ntitle: X\r\ntags:\r\n  - alpha\r\n---\r\n\r\nbody\r\n";
+		const page = parsePage("topics/x.md", raw);
+		expect(page.meta.title).toBe("X");
+		expect(page.meta.tags).toEqual(["alpha"]);
+		expect(page.body).toBe("body\r\n");
+	});
+
+	test("a delimiter-looking line that is not a closing fence stays content", () => {
+		const raw = "---\ntitle: X\n----\nbody\n";
+		const page = parsePage("topics/x.md", raw);
+		expect(page.meta.title).toBe("topics/x.md");
+		expect(page.body).toBe(raw);
+	});
+
 	test("no frontmatter → whole file is body", () => {
 		const page = parsePage("topics/x.md", "# Just markdown\n");
 		expect(page.body).toBe("# Just markdown\n");
@@ -55,6 +70,10 @@ describe("slugify", () => {
 	test("normalizes to kebab-case", () => {
 		expect(slugify("Omp Config: Memory!")).toBe("omp-config-memory");
 		expect(slugify("  ---  ")).toBe("untitled");
+	});
+
+	test("does not leave a trailing dash at the 80-char truncation boundary", () => {
+		expect(slugify(`${"a".repeat(79)} b`)).toBe("a".repeat(79));
 	});
 });
 
@@ -110,6 +129,16 @@ describe("writeTopic", () => {
 		expect(await readFile(join(dir, "topics/omp-config.md"), "utf8")).toBe(before);
 	});
 
+	test("an empty body roundtrips as an idempotent no-op", async () => {
+		const created = await store.writeTopic({ title: "Empty", body: "   " });
+		expect((await store.readPage(created.path))?.body).toBe("");
+		const before = await readFile(join(dir, created.path), "utf8");
+		const again = await store.writeTopic({ title: "Empty", body: "" });
+
+		expect(again.changed).toBe(false);
+		expect(await readFile(join(dir, created.path), "utf8")).toBe(before);
+	});
+
 	test("titles differing only in punctuation share a page", async () => {
 		await store.writeTopic({ title: "OMP Config!", body: "One." });
 		const other = await store.writeTopic({ title: "omp  config", body: "Two." });
@@ -132,6 +161,10 @@ describe("safety", () => {
 			await symlink(outside, join(dir, "linked-dir"));
 			await expect(store.readPage("topics/linked.md")).rejects.toThrow("escapes vault");
 			await expect(store.writePage("linked-dir/evil.md", { title: "x", created: "", updated: "" }, "x")).rejects.toThrow("escapes vault");
+			await expect(store.writePage("linked-dir/new-dir/evil.md", { title: "x", created: "", updated: "" }, "x")).rejects.toThrow(
+				"escapes vault",
+			);
+			expect(existsSync(join(outside, "new-dir"))).toBe(false);
 			await expect(store.deletePage("topics/linked.md")).rejects.toThrow("escapes vault");
 			expect(await readFile(join(outside, "secret.md"), "utf8")).toBe("outside secret");
 		} finally {

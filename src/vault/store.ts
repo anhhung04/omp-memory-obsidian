@@ -11,6 +11,7 @@
  * sessions rebound to the same process cannot interleave writes to a page.
  */
 
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -34,7 +35,10 @@ export function slugify(title: string): string {
 		.toLowerCase()
 		.replace(/[^a-z0-9]+/g, "-")
 		.replace(/^-+|-+$/g, "")
-		.slice(0, 80);
+		.slice(0, 80)
+		// The truncation can land on a separator; keep the slug readable by
+		// pagePath(), which rejects a trailing dash.
+		.replace(/-+$/, "");
 	return slug || "untitled";
 }
 
@@ -120,12 +124,18 @@ function parseScalar(raw: string): string | number | string[] {
 
 export function parsePage(path: string, raw: string): Page {
 	const fallback: Page = { path, meta: { title: path, created: "", updated: "" }, body: raw };
-	if (!raw.startsWith("---\n")) return fallback;
-	const end = raw.indexOf("\n---", 4);
-	if (end < 0) return fallback;
-	const body = raw.slice(end + 4).replace(/^\s*\n/, "");
-	const meta: Record<string, string | number | string[]> = {};
-	const lines = raw.slice(4, end).split("\n");
+	const opening = /^---[ \t]*\r?\n/.exec(raw);
+	if (!opening) return fallback;
+	const frontmatterStart = opening[0].length;
+	// A closing fence must own its whole line. Matching a bare "\n---" prefix
+	// also accepts "----" or "---not-a-fence" and truncates real content.
+	const closing = /^---[ \t]*\r?$/gm;
+	closing.lastIndex = frontmatterStart;
+	const end = closing.exec(raw);
+	if (!end) return fallback;
+	const body = raw.slice(end.index + end[0].length).replace(/^\s*\n/, "");
+	const meta = Object.create(null) as Record<string, string | number | string[]>;
+	const lines = raw.slice(frontmatterStart, end.index).split(/\r?\n/);
 	let arrayKey: string | undefined;
 	for (const line of lines) {
 		const blockItem = /^\s+-\s+(.*)$/.exec(line);
@@ -247,6 +257,31 @@ export class VaultStore {
 		}
 	}
 
+	/**
+	 * Validate the nearest existing parent before creating anything. Unlike
+	 * checking after mkdir(), this cannot create directories through a symlink
+	 * that escapes the vault when the final parent does not exist yet.
+	 */
+	private async assertParentInsideVault(path: string): Promise<void> {
+		const root = await realpath(this.root);
+		let ancestor = dirname(path);
+		while (true) {
+			try {
+				const target = await realpath(ancestor);
+				const rel = relative(root, target);
+				if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+					throw new Error(`path escapes vault root: ${path}`);
+				}
+				return;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				const parent = dirname(ancestor);
+				if (parent === ancestor) throw error;
+				ancestor = parent;
+			}
+		}
+	}
+
 	async readPage(rel: string): Promise<Page | undefined> {
 		const target = this.abs(rel);
 		let raw: string;
@@ -262,11 +297,20 @@ export class VaultStore {
 
 	private async writeUnlocked(rel: string, meta: PageMeta, body: string): Promise<void> {
 		const target = this.abs(rel);
+		await this.assertParentInsideVault(target);
 		await mkdir(dirname(target), { recursive: true });
 		await this.assertInsideVault(dirname(target));
-		const tmp = `${target}.tmp-${process.pid}`;
-		await writeFile(tmp, serializePage(meta, body), "utf8");
-		await rename(tmp, target);
+		// Exclusive create with an unguessable suffix: a pre-existing symlink or
+		// stale temp file must never turn the atomic write into an overwrite
+		// outside the vault.
+		const tmp = `${target}.tmp-${process.pid}-${randomUUID()}`;
+		try {
+			await writeFile(tmp, serializePage(meta, body), { encoding: "utf8", flag: "wx" });
+			await rename(tmp, target);
+		} catch (error) {
+			await rm(tmp, { force: true }).catch(() => {});
+			throw error;
+		}
 		this.emit(rel);
 	}
 
@@ -298,7 +342,10 @@ export class VaultStore {
 	async writeTopic(input: WriteTopicInput, now: Date = new Date()): Promise<WriteTopicResult> {
 		const slug = slugify(input.title);
 		const rel = `topics/${slug}.md`;
-		const body = `${input.body.trim()}\n`;
+		// Keep write normalization and parse output in the same shape so an
+		// empty or whitespace-only body is idempotent too.
+		const trimmed = input.body.trim();
+		const body = trimmed ? `${trimmed}\n` : "";
 		return withLock(rel, async () => {
 			const iso = now.toISOString();
 			const existing = await this.readPage(rel);

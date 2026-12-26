@@ -27,7 +27,9 @@ const STOPWORDS: Record<string, true> = {
 
 export function tokenize(text: string): string[] {
 	const tokens = text.toLowerCase().match(/[a-z0-9][a-z0-9_-]*/g) ?? [];
-	return tokens.filter(t => t.length > 1 && !STOPWORDS[t]);
+	// STOPWORDS is a normal object; Object.hasOwn avoids treating inherited
+	// names such as "constructor" and "__proto__" as stopwords.
+	return tokens.filter(t => t.length > 1 && !Object.hasOwn(STOPWORDS, t));
 }
 
 interface Doc {
@@ -50,7 +52,7 @@ export class VaultIndex {
 
 	constructor(private readonly store: VaultStore) {}
 
-	async rebuild(): Promise<number> {
+	private async collect(): Promise<Doc[]> {
 		const docs: Doc[] = [];
 		for (const path of await this.store.listPages()) {
 			// topics/ is the wiki; INDEX.md is generated from it, so indexing it
@@ -58,22 +60,32 @@ export class VaultIndex {
 			if (!path.startsWith(TOPICS_PREFIX) || !path.endsWith(".md")) continue;
 			const page = await this.store.readPage(path);
 			if (!page) continue;
-			const tf: Record<string, number> = {};
+			// Null-prototype dictionaries: tokens like "__proto__" must be ordinary
+			// keys, not Object.prototype accessors.
+			const tf = Object.create(null) as Record<string, number>;
 			for (const token of tokenize(`${page.meta.title}\n${page.body}`)) {
 				tf[token] = (tf[token] ?? 0) + 1;
 			}
-			const titleTokens: Record<string, true> = {};
+			const titleTokens = Object.create(null) as Record<string, true>;
 			for (const token of tokenize(page.meta.title)) titleTokens[token] = true;
-			const tagTokens: Record<string, true> = {};
+			const tagTokens = Object.create(null) as Record<string, true>;
 			for (const token of tokenize((page.meta.tags ?? []).join(" "))) tagTokens[token] = true;
 			docs.push({ path, title: page.meta.title, body: page.body, tf, titleTokens, tagTokens, links: extractLinks(page.body) });
 		}
+		return docs;
+	}
+
+	async rebuild(): Promise<number> {
+		const docs = await this.collect();
 		this.docs = docs;
 		return docs.length;
 	}
 
 	async search(query: string, limit = 8): Promise<SearchHit[]> {
-		const docs = (await this.rebuild(), this.docs);
+		// Use this call's own snapshot: concurrent searches must not read another
+		// search's in-flight rebuild through the shared cache.
+		const docs = await this.collect();
+		this.docs = docs;
 		const queryTokens = [...new Set(tokenize(query))];
 		if (!queryTokens.length) return [];
 

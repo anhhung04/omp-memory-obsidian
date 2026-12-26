@@ -47,6 +47,11 @@ describe("page references", () => {
 		expect(pageSlug("topics/omp-config.md")).toBe("omp-config");
 		expect(pageSlug("INDEX.md")).toBe("index-md");
 	});
+	test("long generated paths remain readable", () => {
+		const path = pagePath(`${"a".repeat(79)} b`);
+		expect(path).toBe(`topics/${"a".repeat(79)}.md`);
+		expect(pagePath(path)).toBe(path);
+	});
 	test("rejects arbitrary markdown paths", () => {
 		expect(() => pagePath("../../outside.md")).toThrow("unsupported wiki page path");
 		expect(() => pagePath("notes/private.md")).toThrow("unsupported wiki page path");
@@ -105,6 +110,13 @@ describe("backlinks", () => {
 		expect((await backlinks(store, "topics/alpha.md")).map(link => link.slug)).toEqual(["beta"]);
 		expect(await backlinks(store, "gamma")).toEqual([]);
 	});
+
+	test("backlink order is locale-independent code-unit order", async () => {
+		await store.writeTopic({ title: "A B", body: "Links [[target]]." });
+		await store.writeTopic({ title: "AA", body: "Links [[target]]." });
+
+		expect((await backlinks(store, "target")).map(link => link.slug)).toEqual(["a-b", "aa"]);
+	});
 });
 
 describe("VaultIndex.search", () => {
@@ -152,8 +164,51 @@ newword
 		expect((await index.search("wiki index")).map(hit => hit.path)).toEqual([]);
 	});
 
+	test("generated index ordering is locale-independent", async () => {
+		await store.writeTopic({ title: "Upper", body: "x", tags: ["Zeta"] });
+		await store.writeTopic({ title: "Lower", body: "x", tags: ["alpha"] });
+
+		await rebuildIndex(store);
+		const body = (await store.readPage(INDEX_FILE))?.body ?? "";
+		expect(body.indexOf("## Zeta")).toBeLessThan(body.indexOf("## alpha"));
+	});
+
+	test("overlapping rebuilds serialize their scan and write", async () => {
+		await store.writeTopic({ title: "A", body: "x" });
+		const listPages = store.listPages.bind(store);
+		let calls = 0;
+		const gate = Promise.withResolvers<void>();
+		const firstEntered = Promise.withResolvers<void>();
+		store.listPages = async () => {
+			calls++;
+			if (calls === 1) {
+				firstEntered.resolve();
+				await gate.promise;
+			}
+			return listPages();
+		};
+
+		const first = rebuildIndex(store);
+		await firstEntered;
+		const second = rebuildIndex(store);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(calls).toBe(1);
+
+		gate.resolve();
+		await Promise.all([first, second]);
+		expect(calls).toBe(2);
+	});
+
 	test("stopword-only query matches nothing", async () => {
 		await store.writeTopic({ title: "One", body: "the and for" });
 		expect(await index.search("the and for")).toEqual([]);
+	});
+
+	test("inherited object-property names are searchable tokens, not stopwords", async () => {
+		await store.writeTopic({ title: "Alpha", body: "The constructor runs." });
+		await store.writeTopic({ title: "Beta", body: "Unrelated." });
+
+		const hits = await index.search("constructor");
+		expect(hits.map(hit => hit.path)).toEqual(["topics/alpha.md"]);
 	});
 });
